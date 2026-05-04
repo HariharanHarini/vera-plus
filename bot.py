@@ -30,12 +30,23 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 # ──────────────────────────────────────────────
-# CONFIG
+# CONFIG — supports Groq (free) OR Anthropic
 # ──────────────────────────────────────────────
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-MODEL = "claude-sonnet-4-20250514"
-MAX_TOKENS = 900
-TEMPERATURE = 0  # deterministic
+GROQ_API_KEY      = os.environ.get("GROQ_API_KEY", "")
+
+if GROQ_API_KEY:
+    PROVIDER = "groq"
+    MODEL    = "llama-3.3-70b-versatile"
+elif ANTHROPIC_API_KEY:
+    PROVIDER = "anthropic"
+    MODEL    = "claude-sonnet-4-20250514"
+else:
+    PROVIDER = "none"
+    MODEL    = "none"
+
+MAX_TOKENS  = 900
+TEMPERATURE = 0
 
 app = FastAPI(title="Vera-Plus Bot")
 START_TIME = time.time()
@@ -286,17 +297,55 @@ Compose the ideal next WhatsApp message. Output JSON only."""
 
 
 def call_claude(system_prompt: str, user_prompt: str) -> dict:
-    """Call Anthropic API and return parsed response."""
-    if not ANTHROPIC_API_KEY:
-        # Fallback stub for testing without API key
+    """Call LLM (Groq free tier OR Anthropic) and return parsed response."""
+    if PROVIDER == "none":
         return {
-            "body": "Test message — API key not configured.",
+            "body": "No API key configured.",
             "cta": "open_ended",
             "send_as": "vera",
-            "suppression_key": "test:stub",
-            "rationale": "Stub response — no API key.",
+            "suppression_key": "stub",
+            "rationale": "No API key set.",
         }
+    if PROVIDER == "groq":
+        return _call_groq(system_prompt, user_prompt)
+    return _call_anthropic(system_prompt, user_prompt)
 
+
+def _clean_json(raw: str) -> dict:
+    raw = raw.strip()
+    raw = re.sub(r"^```json\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw)
+    return json.loads(raw)
+
+
+def _call_groq(system_prompt: str, user_prompt: str) -> dict:
+    """Call Groq API — completely free tier."""
+    payload = {
+        "model": MODEL,
+        "max_tokens": MAX_TOKENS,
+        "temperature": TEMPERATURE,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user",   "content": user_prompt},
+        ],
+    }
+    with httpx.Client(timeout=30) as client:
+        resp = client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    raw = data["choices"][0]["message"]["content"]
+    return _clean_json(raw)
+
+
+def _call_anthropic(system_prompt: str, user_prompt: str) -> dict:
+    """Call Anthropic Claude API."""
     payload = {
         "model": MODEL,
         "max_tokens": MAX_TOKENS,
@@ -304,8 +353,7 @@ def call_claude(system_prompt: str, user_prompt: str) -> dict:
         "system": system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
     }
-
-    with httpx.Client(timeout=28) as client:
+    with httpx.Client(timeout=30) as client:
         resp = client.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -317,12 +365,8 @@ def call_claude(system_prompt: str, user_prompt: str) -> dict:
         )
         resp.raise_for_status()
         data = resp.json()
-
-    raw = data["content"][0]["text"].strip()
-    # Strip markdown fences if present
-    raw = re.sub(r"^```json\s*", "", raw)
-    raw = re.sub(r"\s*```$", "", raw)
-    return json.loads(raw)
+    raw = data["content"][0]["text"]
+    return _clean_json(raw)
 
 
 def compose_message(
